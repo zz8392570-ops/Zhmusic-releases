@@ -7,6 +7,10 @@ on:
         description: ZhMusic main commit SHA
         required: true
         type: string
+      resume_run:
+        description: Optional build run ID with a saved IPA
+        required: false
+        type: string
 
 concurrency:
   group: zhmusic-publication
@@ -14,6 +18,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   cloudflare:
@@ -30,6 +35,7 @@ jobs:
       GH_TOKEN: ${{ secrets.ZHMUSIC_BUILD_TOKEN }}
       SOURCE_REPOSITORY: zz8392570-ops/Zhmusic
       SOURCE_SHA: ${{ inputs.source_sha }}
+      RESUME_RUN: ${{ inputs.resume_run }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - name: Verify token and private source
@@ -89,14 +95,68 @@ jobs:
           python3 source/scripts/check-temporary-public-build.py
           python3 publication/scripts/check_private_diagnostics.py
 
-      - name: Build snapshot, download IPA, delete temporary repository and publish
+      - name: Verify the saved build run
+        if: ${{ inputs.resume_run != '' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          run = os.environ["RESUME_RUN"]
+          if not re.fullmatch(r"[0-9]+", run):
+              raise SystemExit("恢复构建编号格式错误")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          data = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/actions/runs/{run}"]))
+          if data["path"].split("@", 1)[0] != ".github/workflows/build.yml" or data["head_branch"] != "main" or data["event"] != "workflow_dispatch" or data["status"] != "completed":
+              raise SystemExit("请选择已结束的主分支公开打包任务")
+          PY
+
+      - name: Restore saved package and checksum
+        if: ${{ inputs.resume_run != '' }}
+        uses: actions/download-artifact@v7
+        with:
+          name: saved-ipa-and-session
+          path: source/.temporary-public-builds
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.resume_run }}
+
+      - name: Compile, verify IPA and remove temporary repository
+        if: ${{ inputs.resume_run == '' }}
+        id: compile
         run: |
           test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
-          python3 -u source/scripts/temporary-public-build.py \
-            --publish-repo "$GITHUB_REPOSITORY" --timeout-minutes 90 --execute
+          script=source/scripts/temporary-public-build.py
+          if rg -q -- '--build-only' "$script"; then
+            echo 'separate_publish=true' >> "$GITHUB_OUTPUT"
+            python3 -u "$script" --publish-repo "$GITHUB_REPOSITORY" --timeout-minutes 90 --build-only --execute
+          else
+            python3 -u "$script" --publish-repo "$GITHUB_REPOSITORY" --timeout-minutes 90 --execute
+          fi
+
+      - name: Publish verified IPA and SideStore source
+        if: ${{ inputs.resume_run != '' || steps.compile.outputs.separate_publish == 'true' }}
+        run: |
+          shopt -s nullglob
+          sessions=(source/.temporary-public-builds/*/session.json)
+          if [ "${#sessions[@]}" -ne 1 ]; then
+            echo '未找到唯一的 IPA 恢复记录'
+            exit 1
+          fi
+          script=source/scripts/temporary-public-build.py
+          if rg -q -- '--expected-source-sha' "$script"; then
+            python3 -u "$script" --publish-saved "${sessions[0]}" \
+              --publish-repo "$GITHUB_REPOSITORY" --expected-source-sha "$SOURCE_SHA" --execute
+          else
+            python3 - "${sessions[0]}" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          state = json.loads(Path(sys.argv[1]).read_text())
+          if state["source_sha"] != os.environ["SOURCE_SHA"] or state["publish_repo"] != os.environ["GITHUB_REPOSITORY"]:
+              raise SystemExit("已保存安装包与指定的源码提交或发布仓库不符")
+          PY
+            python3 -u "$script" --publish-saved "${sessions[0]}" --execute
+          fi
 
       - name: Retry cleanup of recorded temporary repository
-        if: ${{ always() }}
+        if: ${{ always() && inputs.resume_run == '' }}
         run: |
           python3 - <<'PY'
           import importlib.util, json

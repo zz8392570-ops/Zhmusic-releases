@@ -37,4 +37,15 @@ jobs:
       - name: Check mirror preparation
         run: python3 scripts/check-cloudflare-pages.py
       - name: Mirror published package and verify public downloads
+        id: mirror
         run: python3 -u scripts/cloudflare-pages.py
+      - name: Summarize mirror verification
+        if: ${{ always() }}
+        env:
+          MIRROR_OUTCOME: ${{ steps.mirror.outcome }}
+        run: |
+          if [ "$MIRROR_OUTCOME" = success ]; then
+            echo '- Cloudflare 镜像与公网下载校验：成功' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '- Cloudflare 镜像与公网下载校验：未完成，可从 Sync Cloudflare Pages 单独重试' >> "$GITHUB_STEP_SUMMARY"
+          fi
